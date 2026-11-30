@@ -11,6 +11,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import mysql from 'mysql2/promise';
 import { toDbValue } from './postgrest.js';
+import { cifrarPassword } from './seguridad.js';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const LOCAL = path.join(ROOT, '.env');
@@ -25,7 +26,7 @@ if (!URL_SUPABASE?.startsWith('https://') || !KEY) {
 
 let adminPassword = process.env.LOCAL_ADMIN_PASSWORD;
 if (!adminPassword) {
-  adminPassword = crypto.randomBytes(6).toString('base64url');
+  adminPassword = crypto.randomBytes(9).toString('base64url');
   fs.appendFileSync(LOCAL, `LOCAL_ADMIN_PASSWORD=${adminPassword}\n`);
 }
 
@@ -103,7 +104,7 @@ for (const tabla of TABLAS) {
     for (let i = 0; i < filas.length; i += 500) {
       const lote = filas.slice(i, i + 500).map((f) =>
         nombres.map((c) => {
-          if (tabla === 'admin_user' && c === 'password') return adminPassword;
+          if (tabla === 'admin_user' && c === 'password') return cifrarPassword(adminPassword);
           if (tabla === 'admin_user' && c === 'role') return f.role === 'super_admin' || f.role === 'admin_black' ? 'super_admin' : 'admin';
           return toDbValue(tipos[tabla][c], f[c]);
         }),

@@ -6,6 +6,7 @@
 
 import cors from 'cors';
 import express from 'express';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
@@ -18,26 +19,56 @@ import {
   buildWhere,
   parseSelect,
   qid,
+  resolveEmbed,
   selectColumns,
   toDbValue,
 } from './postgrest.js';
+import {
+  autorizarTabla,
+  cifrarPassword,
+  crearToken,
+  esHash,
+  leerToken,
+  mencionaPassword,
+  tablasEmbebidas,
+  tokenDeCabecera,
+  verificarPassword,
+} from './seguridad.js';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 if (fs.existsSync(path.join(ROOT, '.env'))) process.loadEnvFile(path.join(ROOT, '.env'));
 
-const PORT = Number(process.env.API_PORT ?? 3001);
-const UPLOADS = path.join(ROOT, 'uploads');
+const PRODUCCION = process.env.NODE_ENV === 'production';
+const PORT = Number(process.env.PORT ?? process.env.API_PORT ?? 3001);
+const UPLOADS = process.env.UPLOADS_DIR ? path.resolve(process.env.UPLOADS_DIR) : path.join(ROOT, 'uploads');
+// Carpeta con el frontend compilado (npm run build:mysql). Si existe, la API también sirve la página.
+const WEB_DIR = path.resolve(process.env.WEB_DIR ?? path.join(ROOT, '..', 'sistema-de-gestion', 'dist'));
+
+// Secreto con el que se firman las sesiones
+let SECRETO = process.env.JWT_SECRET;
+if (!SECRETO || SECRETO.length < 32) {
+  if (PRODUCCION) {
+    console.error('Falta JWT_SECRET (mínimo 32 caracteres). Genera uno con: openssl rand -hex 32');
+    process.exit(1);
+  }
+  SECRETO = crypto.randomBytes(32).toString('hex');
+  console.warn('Aviso: sin JWT_SECRET en .env; las sesiones se cierran al reiniciar la API.');
+}
 
 // ---------------------------------------------------------------------------
 // Conexión a MySQL
 // ---------------------------------------------------------------------------
 
-const pool = mysql.createPool({
+const CONEXION = {
   host: process.env.MYSQL_HOST ?? '127.0.0.1',
   port: Number(process.env.MYSQL_PORT ?? 3306),
   user: process.env.MYSQL_USER ?? 'root',
   password: process.env.MYSQL_PASSWORD ?? '',
   database: process.env.MYSQL_DATABASE ?? 'sistema_gestion',
+};
+
+const pool = mysql.createPool({
+  ...CONEXION,
   connectionLimit: 10,
   timezone: 'Z',
   charset: 'utf8mb4',
@@ -131,6 +162,8 @@ async function leer(conn, table, items, whereSql, whereParams, extra = '') {
   }
   for (const row of rows) for (const h of hidden) delete row['__' + h];
   for (const row of rows) delete row.__vacio;
+  // La contraseña (cifrada) nunca sale de la API
+  if (table === 'admin_user') for (const row of rows) delete row.password;
   return rows;
 }
 
@@ -181,6 +214,13 @@ function filaParaDb(table, fila) {
   for (const [k, v] of Object.entries(fila)) {
     if (!cols[k]) {
       throw new ApiError(400, 'PGRST204', `Could not find the '${k}' column of '${table}' in the schema cache`);
+    }
+    if (table === 'admin_user' && k === 'password') {
+      if (typeof v !== 'string' || v.length < 8) {
+        throw new ApiError(400, '23514', 'La contraseña debe tener al menos 8 caracteres');
+      }
+      out[k] = cifrarPassword(v);
+      continue;
     }
     out[k] = toDbValue(cols[k].type, v);
   }
@@ -258,6 +298,8 @@ function emitir(table, type, nuevas = [], viejas = []) {
   const lista = type === 'DELETE' ? viejas : nuevas;
   for (const sub of suscripciones) {
     if (sub.ws.readyState !== 1) continue;
+    // Los cambios traen filas completas: solo a administradores con sesión vigente
+    if (!leerToken(sub.token, SECRETO)) continue;
     for (let i = 0; i < lista.length; i++) {
       const record = type === 'DELETE' ? null : nuevas[i];
       const old = type === 'INSERT' ? null : (viejas[i] ?? null);
@@ -299,7 +341,8 @@ function iniciarRealtime(server) {
       if (msg.event === 'phx_join') {
         const cambios = msg.payload?.config?.postgres_changes ?? [];
         const bindings = cambios.map((c) => ({ id: siguienteId++, event: c.event, schema: c.schema, table: c.table, filter: c.filter }));
-        const sub = { ws, topic: msg.topic, bindings };
+        // supabase-js puede mandar el token después (evento access_token); hasta entonces no recibe nada
+        const sub = { ws, topic: msg.topic, bindings, token: msg.payload?.access_token ?? null };
         propias.get(msg.topic) && suscripciones.delete(propias.get(msg.topic));
         propias.set(msg.topic, sub);
         suscripciones.add(sub);
@@ -310,7 +353,11 @@ function iniciarRealtime(server) {
         if (sub) suscripciones.delete(sub);
         propias.delete(msg.topic);
         reply(msg);
-      } else if (msg.event === 'heartbeat' || msg.event === 'access_token') {
+      } else if (msg.event === 'access_token') {
+        const sub = propias.get(msg.topic);
+        if (sub) sub.token = msg.payload?.access_token ?? null;
+        reply(msg);
+      } else if (msg.event === 'heartbeat') {
         reply(msg);
       }
     });
@@ -355,7 +402,11 @@ const RPC = {
 // ---------------------------------------------------------------------------
 
 const app = express();
-app.use(cors({ exposedHeaders: ['Content-Range', 'Content-Location'] }));
+app.disable('x-powered-by');
+app.set('trust proxy', 1); // detrás de nginx o del proxy del hosting: IP real del visitante
+// CORS_ORIGIN: dominios permitidos separados por coma. Sin definir: cualquiera (desarrollo).
+const origenes = process.env.CORS_ORIGIN?.split(',').map((o) => o.trim()).filter(Boolean);
+app.use(cors({ origin: origenes?.length ? origenes : true, exposedHeaders: ['Content-Range', 'Content-Location'] }));
 // Registra en consola las peticiones que fallan (4xx/5xx) para depurar
 app.use((req, res, next) => {
   res.on('finish', () => {
@@ -368,7 +419,7 @@ app.use(express.json({ limit: '20mb', type: ['application/json', 'application/*+
 const ruta = (fn) => (req, res) =>
   Promise.resolve(fn(req, res)).catch((err) => {
     const e = aApiError(err);
-    if (e.status >= 500) console.error(err);
+    if (e.status >= 500 && !(err instanceof ApiError)) console.error(err);
     res.status(e.status).json(e);
   });
 
@@ -390,9 +441,69 @@ function aApiError(err) {
   return new ApiError(status, code, err.sqlMessage ?? err.message, err.code ?? null);
 }
 
-app.get('/', (_req, res) => res.json({ ok: true, servicio: 'API local MySQL del sistema de gestión' }));
+// ---------------------------------------------------------------------------
+// Sesión: quién hace la petición
+// ---------------------------------------------------------------------------
+
+const ADMIN_PUBLICO = 'id, email, name, dni, area_id, role, created_at';
+
+/** Usuario de la sesión (o null si es un visitante). Se consulta la base para respetar bajas y cambios de rol. */
+async function usuarioDe(req) {
+  if (req.usuario !== undefined) return req.usuario;
+  const datos = leerToken(tokenDeCabecera(req.get('authorization')), SECRETO);
+  let usuario = null;
+  if (datos) {
+    const [filas] = await pool.query('SELECT id, role FROM admin_user WHERE id = ?', [datos.sub]);
+    usuario = filas[0] ? { id: Number(filas[0].id), role: filas[0].role } : null;
+  }
+  req.usuario = usuario;
+  return usuario;
+}
+
+async function exigirSesion(req) {
+  const usuario = await usuarioDe(req);
+  if (!usuario) throw new ApiError(401, '42501', 'Inicia sesión para hacer esta operación');
+  return usuario;
+}
+
+// Límite de intentos fallidos de inicio de sesión: 10 cada 15 minutos por IP
+const intentos = new Map();
+const VENTANA = 15 * 60 * 1000;
+function registrarFallo(ip) {
+  const ahora = Date.now();
+  const lista = (intentos.get(ip) ?? []).filter((t) => ahora - t < VENTANA);
+  lista.push(ahora);
+  intentos.set(ip, lista);
+}
+const bloqueado = (ip) => (intentos.get(ip) ?? []).filter((t) => Date.now() - t < VENTANA).length >= 10;
+
+app.post('/auth/v1/login', ruta(async (req, res) => {
+  const ip = req.ip;
+  if (bloqueado(ip)) throw new ApiError(429, 'too_many_requests', 'Demasiados intentos. Espera 15 minutos.');
+  const email = String(req.body?.email ?? '').trim().toLowerCase();
+  const password = String(req.body?.password ?? '');
+  const [filas] = await pool.query(`SELECT ${ADMIN_PUBLICO}, password FROM admin_user WHERE LOWER(email) = ?`, [email]);
+  const fila = filas[0];
+  if (!fila || !verificarPassword(password, fila.password)) {
+    registrarFallo(ip);
+    throw new ApiError(401, 'invalid_credentials', 'Email o contraseña incorrectos');
+  }
+  intentos.delete(ip);
+  delete fila.password;
+  fila.id = Number(fila.id);
+  res.json({ token: crearToken(fila, SECRETO), user: fila });
+}));
+
+app.get('/auth/v1/me', ruta(async (req, res) => {
+  const { id } = await exigirSesion(req);
+  const [filas] = await pool.query(`SELECT ${ADMIN_PUBLICO} FROM admin_user WHERE id = ?`, [id]);
+  res.json({ ...filas[0], id: Number(filas[0].id) });
+}));
+
+app.get(['/health', '/api/health'], (_req, res) => res.json({ ok: true }));
 
 app.post('/rest/v1/rpc/:fn', ruta(async (req, res) => {
+  await exigirSesion(req);
   const fn = RPC[req.params.fn];
   if (!fn) throw new ApiError(404, 'PGRST202', `Could not find the function public.${req.params.fn}`);
   const data = await fn(pool, req.body ?? {});
@@ -404,6 +515,26 @@ app.all('/rest/v1/:table', ruta(async (req, res) => {
   tablaValida(table);
   const q = new URL(req.originalUrl, 'http://x').searchParams;
   const items = parseSelect(q.get('select') ?? '*');
+
+  if (mencionaPassword(q, items)) throw new ApiError(403, '42501', 'La columna password no se puede consultar');
+  const usuario = await usuarioDe(req);
+  autorizarTabla({
+    usuario,
+    metodo: req.method,
+    tabla: table,
+    query: q,
+    embebidas: tablasEmbebidas(table, items, (t, objetivo) => resolveEmbed(t, objetivo, meta).table),
+    prefer: req.get('Prefer') ?? '',
+  });
+  if (!usuario && req.method === 'POST') {
+    // Un visitante solo crea reportes nuevos y pendientes
+    const cuerpo = Array.isArray(req.body) ? req.body : [req.body ?? {}];
+    const prohibidas = ['id', 'status', 'reviewed', 'reviewed_at', 'reviewed_by'];
+    if (cuerpo.length !== 1 || prohibidas.some((c) => cuerpo[0][c] != null && !(c === 'status' && cuerpo[0][c] === 'pending'))) {
+      throw new ApiError(403, '42501', 'Datos no permitidos en un reporte nuevo');
+    }
+  }
+
   const where = buildWhere(table, q, meta);
 
   if (req.method === 'GET' || req.method === 'HEAD') {
@@ -490,10 +621,19 @@ const errorStorage = (fn) => (req, res) =>
     res.status(status).json({ statusCode: String(status), error: err.code ?? 'Error', message: err.message });
   });
 
+// Solo imágenes: así nadie puede subir una página o un script y servirlo desde este dominio
+const EXTENSIONES = new Set(['.jpg', '.jpeg', '.png', '.webp', '.gif']);
+const MAX_ARCHIVO = 10 * 1024 * 1024;
+
 async function subir(req, res) {
   const { bucket } = req.params;
   const archivo = req.params[0];
   const destino = rutaSegura(bucket, archivo);
+  const usuario = await usuarioDe(req);
+  if (!EXTENSIONES.has(path.extname(archivo).toLowerCase())) {
+    throw new ApiError(400, 'InvalidKey', 'Solo se permiten imágenes (jpg, png, webp, gif)');
+  }
+  if (!usuario && bucket !== 'images') throw new ApiError(401, 'Unauthorized', 'Inicia sesión para subir archivos');
   let datos = Buffer.isBuffer(req.body) ? req.body : null;
   const tipo = req.get('content-type') ?? '';
   if (datos && tipo.startsWith('multipart/form-data')) {
@@ -503,7 +643,9 @@ async function subir(req, res) {
     datos = archivoForm ? Buffer.from(await archivoForm.arrayBuffer()) : null;
   }
   if (!datos) throw new ApiError(400, 'InvalidRequest', 'No se recibió ningún archivo');
+  if (datos.length > MAX_ARCHIVO) throw new ApiError(413, 'EntityTooLarge', 'La imagen supera los 10 MB');
   const reemplazar = req.method === 'PUT' || req.get('x-upsert') === 'true';
+  if (reemplazar && !usuario) throw new ApiError(401, 'Unauthorized', 'Inicia sesión para reemplazar archivos');
   if (!reemplazar && fs.existsSync(destino)) throw new ApiError(409, 'Duplicate', 'The resource already exists');
   fs.mkdirSync(path.dirname(destino), { recursive: true });
   fs.writeFileSync(destino, datos);
@@ -516,11 +658,13 @@ app.put('/storage/v1/object/:bucket/*', cuerpoCrudo, errorStorage(subir));
 
 app.get(['/storage/v1/object/public/:bucket/*', '/storage/v1/object/:bucket/*'], errorStorage(async (req, res) => {
   const destino = rutaSegura(req.params.bucket, req.params[0]);
-  if (!fs.existsSync(destino)) throw new ApiError(404, 'not_found', 'Object not found');
-  res.sendFile(destino);
+  if (!fs.existsSync(destino) || !fs.statSync(destino).isFile()) throw new ApiError(404, 'not_found', 'Object not found');
+  res.set('X-Content-Type-Options', 'nosniff');
+  res.sendFile(destino, { maxAge: '7d' });
 }));
 
 app.delete('/storage/v1/object/:bucket', errorStorage(async (req, res) => {
+  await exigirSesion(req);
   const { bucket } = req.params;
   const borrados = [];
   for (const p of req.body?.prefixes ?? []) {
@@ -547,6 +691,7 @@ app.all('/functions/v1/:name', (req, res) => {
 
 app.post('/webhooks/builderbot/report', ruta(async (req, res) => {
   const secretEsperado = process.env.BUILDERBOT_WEBHOOK_SECRET;
+  if (PRODUCCION && !secretEsperado) throw new ApiError(503, 'PGRST301', 'Falta BUILDERBOT_WEBHOOK_SECRET en el servidor');
   if (secretEsperado && req.get('x-webhook-secret') !== secretEsperado) {
     throw new ApiError(401, 'PGRST301', 'Webhook secreto inválido');
   }
@@ -648,14 +793,69 @@ app.post('/webhooks/builderbot/report', ruta(async (req, res) => {
 
 // ---------------------------------------------------------------------------
 
-await cargarEstructura();
-if (!Object.keys(meta.columns).length) {
-  console.error('La base de datos está vacía. Ejecuta primero: npm run mysql:init');
-  process.exit(1);
+// ---------------------------------------------------------------------------
+// Página web (frontend compilado) en el mismo dominio que la API
+// ---------------------------------------------------------------------------
+
+if (fs.existsSync(path.join(WEB_DIR, 'index.html'))) {
+  app.use(express.static(WEB_DIR, {
+    index: false,
+    setHeaders(res, archivo) {
+      // Los archivos de /assets llevan un hash en el nombre: se guardan en caché un año
+      if (archivo.includes(`${path.sep}assets${path.sep}`)) res.set('Cache-Control', 'public, max-age=31536000, immutable');
+    },
+  }));
+  // Cualquier otra ruta que no sea de la API es una página de la app (React Router)
+  app.get(/^\/(?!rest\/|storage\/|auth\/|functions\/|realtime\/|webhooks\/).*/, (_req, res) => {
+    res.set('Cache-Control', 'no-cache');
+    res.sendFile(path.join(WEB_DIR, 'index.html'));
+  });
+} else {
+  app.get('/', (_req, res) => res.json({ ok: true, servicio: 'API MySQL del sistema de gestión' }));
 }
+
+// ---------------------------------------------------------------------------
+// Arranque
+// ---------------------------------------------------------------------------
+
+/** En un servidor nuevo crea las tablas (sql/schema.sql) en la base configurada */
+async function crearTablasSiFaltan() {
+  await cargarEstructura();
+  if (Object.keys(meta.columns).length) return;
+  console.log('Base de datos vacía: creando tablas…');
+  const sql = fs.readFileSync(path.join(ROOT, 'sql', 'schema.sql'), 'utf8')
+    .replace(/^CREATE DATABASE[^;]*;/m, '')
+    .replace(/^USE [^;]*;/m, '');
+  const conn = await mysql.createConnection({ ...CONEXION, multipleStatements: true });
+  await conn.query(sql);
+  await conn.end();
+  await cargarEstructura();
+}
+
+/** Cifra las contraseñas que aún estén en texto plano y crea el primer super admin si no hay ninguno */
+async function prepararAdministradores() {
+  const [filas] = await pool.query('SELECT id, password FROM admin_user');
+  for (const f of filas.filter((x) => !esHash(x.password))) {
+    await pool.query('UPDATE admin_user SET password = ? WHERE id = ?', [cifrarPassword(f.password), f.id]);
+  }
+  if (filas.some((x) => !esHash(x.password))) console.log(`Contraseñas cifradas: ${filas.filter((x) => !esHash(x.password)).length}`);
+
+  const email = process.env.ADMIN_EMAIL;
+  const password = process.env.ADMIN_PASSWORD;
+  if (!filas.length && email && password) {
+    await pool.query("INSERT INTO admin_user (email, password, name, role) VALUES (?, ?, 'Administrador', 'super_admin')", [email, cifrarPassword(password)]);
+    console.log(`Primer super admin creado: ${email}`);
+  } else if (!filas.length) {
+    console.warn('No hay administradores. Define ADMIN_EMAIL y ADMIN_PASSWORD para crear el primero.');
+  }
+}
+
+await crearTablasSiFaltan();
+await prepararAdministradores();
 const server = http.createServer(app);
 iniciarRealtime(server);
 server.listen(PORT, () => {
-  console.log(`API local (MySQL) lista en http://localhost:${PORT}`);
+  console.log(`API (MySQL) lista en http://localhost:${PORT}`);
   console.log(`Tablas: ${Object.keys(meta.columns).length}`);
+  console.log(fs.existsSync(path.join(WEB_DIR, 'index.html')) ? `Página web: ${WEB_DIR}` : 'Página web: no compilada (solo API)');
 });

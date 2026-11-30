@@ -1,0 +1,64 @@
+# Sistema completo en un servidor: MySQL + API/página + HTTPS automático.
+#
+#   cp .env.produccion.example .env.produccion   # y completa los valores
+#   docker compose --env-file .env.produccion up -d --build
+#
+# Requiere las carpetas backend/ y sistema-de-gestion/ una al lado de la otra.
+
+services:
+  db:
+    image: mysql:8.4
+    restart: unless-stopped
+    environment:
+      MYSQL_DATABASE: sistema_gestion
+      MYSQL_USER: sistema
+      MYSQL_PASSWORD: ${MYSQL_PASSWORD:?Falta MYSQL_PASSWORD}
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:?Falta MYSQL_ROOT_PASSWORD}
+    volumes:
+      - db:/var/lib/mysql
+    healthcheck:
+      test: ["CMD-SHELL", "mysqladmin ping -h 127.0.0.1 -u root -p\"$$MYSQL_ROOT_PASSWORD\" --silent"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+
+  app:
+    build:
+      context: ..
+      dockerfile: backend/Dockerfile
+    restart: unless-stopped
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      MYSQL_HOST: db
+      MYSQL_PORT: 3306
+      MYSQL_USER: sistema
+      MYSQL_PASSWORD: ${MYSQL_PASSWORD}
+      MYSQL_DATABASE: sistema_gestion
+      JWT_SECRET: ${JWT_SECRET:?Falta JWT_SECRET}
+      ADMIN_EMAIL: ${ADMIN_EMAIL:-}
+      ADMIN_PASSWORD: ${ADMIN_PASSWORD:-}
+      BUILDERBOT_WEBHOOK_SECRET: ${BUILDERBOT_WEBHOOK_SECRET:-}
+    volumes:
+      - uploads:/app/uploads
+
+  # Recibe las visitas en 80/443 y obtiene el certificado HTTPS solo (Let's Encrypt)
+  caddy:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    depends_on:
+      - app
+    ports:
+      - "80:80"
+      - "443:443"
+    environment:
+      DOMINIO: ${DOMINIO:-localhost}
+    command: caddy reverse-proxy --from ${DOMINIO:-localhost} --to app:3001
+    volumes:
+      - caddy:/data
+
+volumes:
+  db:
+  uploads:
+  caddy:
