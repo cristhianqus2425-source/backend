@@ -356,6 +356,13 @@ const RPC = {
 
 const app = express();
 app.use(cors({ exposedHeaders: ['Content-Range', 'Content-Location'] }));
+// Registra en consola las peticiones que fallan (4xx/5xx) para depurar
+app.use((req, res, next) => {
+  res.on('finish', () => {
+    if (res.statusCode >= 400) console.warn(`${res.statusCode} ${req.method} ${req.originalUrl}`);
+  });
+  next();
+});
 app.use(express.json({ limit: '20mb', type: ['application/json', 'application/*+json'] }));
 
 const ruta = (fn) => (req, res) =>

@@ -18,7 +18,9 @@ frontend (`sistema-de-gestion`) funciona igual: solo apunta a `http://localhost:
 
 ## Primera vez
 
-1. Instala MySQL 8.4 y crea la carpeta de datos en `%USERPROFILE%\mysql` (con `my.ini`).
+1. Instala MySQL 8.4:
+   - **macOS:** `brew install mysql@8.4` (se enciende con `npm run db:start` y se apaga con `npm run db:stop`).
+   - **Windows:** crea la carpeta de datos en `%USERPROFILE%\mysql` (con `my.ini`) y usa `npm run db:start:win`.
 2. Copia `.env.example` como `.env` y completa los valores.
 3. Ejecuta:
 
