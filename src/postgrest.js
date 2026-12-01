@@ -1,5 +1,5 @@
-// Traduce las consultas que envía @supabase/supabase-js (protocolo PostgREST)
-// a SQL de MySQL. Así el frontend sigue igual y solo cambia la URL del .env.
+// Traduce las consultas del frontend (formato de URL de PostgREST: ?columna=eq.valor)
+// a SQL de MySQL.
 //
 // Soporta lo que usa el sistema:
 //   select=*,alias:tabla(col,...),alias:col->json->>campo

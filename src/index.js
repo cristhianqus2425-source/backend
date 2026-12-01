@@ -1,6 +1,11 @@
-// Servidor local que reemplaza a Supabase usando MySQL.
-// Habla el mismo protocolo que supabase-js (REST, Storage, Realtime y Functions),
-// así el frontend funciona igual: solo cambia VITE_SUPABASE_URL a http://localhost:3001.
+// API del sistema de gestión de reportes (UPeU Juliaca) sobre MySQL.
+//
+//   /api/auth/login, /api/auth/me      sesión del panel
+//   /api/<tabla>, /api/rpc/<función>   datos (filtros estilo PostgREST: ?columna=eq.valor)
+//   /api/archivos/<bucket>/<ruta>       subir imágenes;  /uploads/<bucket>/<ruta>  verlas
+//   /realtime                           cambios en vivo (WebSocket)
+//   /webhooks/whatsapp, /webhooks/identificar   BuilderBot (WhatsApp)
+//   todo lo demás                       la página (frontend compilado)
 //
 // Iniciar:  npm start   (lee .env)
 
@@ -13,6 +18,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import mysql from 'mysql2/promise';
 import { WebSocketServer } from 'ws';
+import { crearRetroYPrompt, crearWhatsApp } from './whatsapp.js';
 import {
   ApiError,
   buildOrder,
@@ -41,7 +47,7 @@ if (fs.existsSync(path.join(ROOT, '.env'))) process.loadEnvFile(path.join(ROOT, 
 const PRODUCCION = process.env.NODE_ENV === 'production';
 const PORT = Number(process.env.PORT ?? process.env.API_PORT ?? 3001);
 const UPLOADS = process.env.UPLOADS_DIR ? path.resolve(process.env.UPLOADS_DIR) : path.join(ROOT, 'uploads');
-// Carpeta con el frontend compilado (npm run build:mysql). Si existe, la API también sirve la página.
+// Carpeta con el frontend compilado (npm run build). Si existe, la API también sirve la página.
 const WEB_DIR = path.resolve(process.env.WEB_DIR ?? path.join(ROOT, '..', 'sistema-de-gestion', 'dist'));
 
 // Secreto con el que se firman las sesiones
@@ -267,13 +273,20 @@ async function clavesQueCumplen(conn, table, where) {
 }
 
 // ---------------------------------------------------------------------------
-// Realtime: avisa los cambios hechos a través de este servidor
+// Tiempo real: avisa al panel los cambios hechos a través de este servidor
+//
+// WebSocket en /realtime. Mensajes del navegador (JSON):
+//   { tipo: 'auth', token }                                  sesión del panel
+//   { tipo: 'suscribir', id, tabla, evento, filtro }         evento: INSERT | UPDATE | DELETE | *
+//   { tipo: 'cancelar', id }
+// Mensajes del servidor:
+//   { tipo: 'cambio', id, tabla, evento, nuevo, viejo }
 // ---------------------------------------------------------------------------
 
-/** canal → { ws, topic, joinRef, bindings: [{ id, event, table, filter }] } */
-const suscripciones = new Set();
-let siguienteId = 1;
+/** Conexiones abiertas: ws → { token, subs: Map(id → { tabla, evento, filtro }) } */
+const conexiones = new Map();
 
+/** filtro "columna=op.valor" (op: eq, neq, gt, gte, lt, lte, in) */
 function cumpleFiltro(filtro, fila) {
   if (!filtro) return true;
   const m = filtro.match(/^(\w+)=(eq|neq|gt|gte|lt|lte|in)\.(.*)$/);
@@ -294,43 +307,42 @@ function cumpleFiltro(filtro, fila) {
 }
 
 function emitir(table, type, nuevas = [], viejas = []) {
-  const commit = new Date().toISOString();
   const lista = type === 'DELETE' ? viejas : nuevas;
-  for (const sub of suscripciones) {
-    if (sub.ws.readyState !== 1) continue;
+  for (const [ws, con] of conexiones) {
     // Los cambios traen filas completas: solo a administradores con sesión vigente
-    if (!leerToken(sub.token, SECRETO)) continue;
+    if (ws.readyState !== 1 || !leerToken(con.token, SECRETO)) continue;
     for (let i = 0; i < lista.length; i++) {
-      const record = type === 'DELETE' ? null : nuevas[i];
-      const old = type === 'INSERT' ? null : (viejas[i] ?? null);
-      const ids = sub.bindings
-        .filter((b) => (b.table === table || b.table === '*') && (b.event === '*' || b.event === type))
-        .filter((b) => cumpleFiltro(b.filter, record ?? old))
-        .map((b) => b.id);
-      if (!ids.length) continue;
-      sub.ws.send(JSON.stringify({
-        topic: sub.topic,
-        event: 'postgres_changes',
-        ref: null,
-        payload: {
-          ids,
-          data: { schema: 'public', table, commit_timestamp: commit, type, columns: [], errors: null, record, old_record: old },
-        },
-      }));
+      const nuevo = type === 'DELETE' ? null : nuevas[i];
+      const viejo = type === 'INSERT' ? null : (viejas[i] ?? null);
+      if (table === 'admin_user') {
+        if (nuevo) delete nuevo.password;
+        if (viejo) delete viejo.password;
+      }
+      for (const [id, s] of con.subs) {
+        if (s.tabla !== table || (s.evento !== '*' && s.evento !== type)) continue;
+        if (!cumpleFiltro(s.filtro, nuevo ?? viejo)) continue;
+        ws.send(JSON.stringify({ tipo: 'cambio', id, tabla: table, evento: type, nuevo, viejo }));
+      }
     }
   }
+}
+
+/** Lee la fila completa y la avisa (para cambios hechos fuera de la ruta REST, p. ej. WhatsApp) */
+async function emitirFila(table, type, id, viejo = null) {
+  const [fila] = await leer(pool, table, [{ type: 'star' }], ` WHERE ${qid(table)}.\`id\` = ?`, [id]);
+  if (fila) emitir(table, type, [fila], viejo ? [viejo] : []);
 }
 
 function iniciarRealtime(server) {
   const wss = new WebSocketServer({ noServer: true });
   server.on('upgrade', (req, socket, head) => {
-    if (!req.url.startsWith('/realtime/v1/websocket')) return socket.destroy();
+    if (!req.url.startsWith('/realtime')) return socket.destroy();
     wss.handleUpgrade(req, socket, head, (ws) => wss.emit('connection', ws));
   });
   wss.on('connection', (ws) => {
-    const propias = new Map();
-    const reply = (msg, response = {}) =>
-      ws.send(JSON.stringify({ topic: msg.topic, event: 'phx_reply', ref: msg.ref, join_ref: msg.join_ref, payload: { status: 'ok', response } }));
+    const con = { token: null, subs: new Map(), vivo: true };
+    conexiones.set(ws, con);
+    ws.on('pong', () => { con.vivo = true; });
     ws.on('message', (raw) => {
       let msg;
       try {
@@ -338,35 +350,29 @@ function iniciarRealtime(server) {
       } catch {
         return;
       }
-      if (msg.event === 'phx_join') {
-        const cambios = msg.payload?.config?.postgres_changes ?? [];
-        const bindings = cambios.map((c) => ({ id: siguienteId++, event: c.event, schema: c.schema, table: c.table, filter: c.filter }));
-        // supabase-js puede mandar el token después (evento access_token); hasta entonces no recibe nada
-        const sub = { ws, topic: msg.topic, bindings, token: msg.payload?.access_token ?? null };
-        propias.get(msg.topic) && suscripciones.delete(propias.get(msg.topic));
-        propias.set(msg.topic, sub);
-        suscripciones.add(sub);
-        reply(msg, { postgres_changes: bindings });
-        ws.send(JSON.stringify({ topic: msg.topic, event: 'system', ref: null, payload: { status: 'ok', message: 'Subscribed to PostgreSQL', extension: 'postgres_changes', channel: msg.topic.replace(/^realtime:/, '') } }));
-      } else if (msg.event === 'phx_leave') {
-        const sub = propias.get(msg.topic);
-        if (sub) suscripciones.delete(sub);
-        propias.delete(msg.topic);
-        reply(msg);
-      } else if (msg.event === 'access_token') {
-        const sub = propias.get(msg.topic);
-        if (sub) sub.token = msg.payload?.access_token ?? null;
-        reply(msg);
-      } else if (msg.event === 'heartbeat') {
-        reply(msg);
-      }
+      if (msg.tipo === 'auth') con.token = typeof msg.token === 'string' ? msg.token : null;
+      else if (msg.tipo === 'suscribir' && msg.id != null && typeof msg.tabla === 'string') {
+        con.subs.set(String(msg.id), { tabla: msg.tabla, evento: msg.evento ?? '*', filtro: msg.filtro ?? null });
+      } else if (msg.tipo === 'cancelar') con.subs.delete(String(msg.id));
     });
-    ws.on('close', () => propias.forEach((s) => suscripciones.delete(s)));
+    ws.on('close', () => conexiones.delete(ws));
   });
+  // Ping cada 30 s: mantiene la conexión abierta detrás de proxies y limpia las caídas
+  setInterval(() => {
+    for (const [ws, con] of conexiones) {
+      if (!con.vivo) {
+        ws.terminate();
+        conexiones.delete(ws);
+        continue;
+      }
+      con.vivo = false;
+      ws.ping();
+    }
+  }, 30_000).unref();
 }
 
 // ---------------------------------------------------------------------------
-// Funciones RPC (equivalentes a las funciones de PostgreSQL de Supabase)
+// Funciones RPC
 // ---------------------------------------------------------------------------
 
 const RPC = {
@@ -466,6 +472,21 @@ async function exigirSesion(req) {
   return usuario;
 }
 
+/**
+ * Exige sesión y permiso en alguno de los módulos (el super admin puede todo).
+ * nivel 'edit' exige permiso de edición.
+ */
+async function exigirModulo(req, modulos, nivel = 'view') {
+  const usuario = await exigirSesion(req);
+  const [[fila]] = await pool.query('SELECT email FROM admin_user WHERE id = ?', [usuario.id]);
+  const conEmail = { ...usuario, email: fila?.email ?? null };
+  if (usuario.role === 'super_admin') return conEmail;
+  const [permisos] = await pool.query('SELECT access FROM admin_modules WHERE user_id = ? AND module_key IN (?)', [usuario.id, modulos]);
+  const ok = permisos.some((p) => nivel === 'view' || p.access === 'edit');
+  if (!ok) throw new ApiError(403, '42501', 'No tienes permiso para esta sección');
+  return conEmail;
+}
+
 // Límite de intentos fallidos de inicio de sesión: 10 cada 15 minutos por IP
 const intentos = new Map();
 const VENTANA = 15 * 60 * 1000;
@@ -477,7 +498,7 @@ function registrarFallo(ip) {
 }
 const bloqueado = (ip) => (intentos.get(ip) ?? []).filter((t) => Date.now() - t < VENTANA).length >= 10;
 
-app.post('/auth/v1/login', ruta(async (req, res) => {
+app.post('/api/auth/login', ruta(async (req, res) => {
   const ip = req.ip;
   if (bloqueado(ip)) throw new ApiError(429, 'too_many_requests', 'Demasiados intentos. Espera 15 minutos.');
   const email = String(req.body?.email ?? '').trim().toLowerCase();
@@ -494,7 +515,7 @@ app.post('/auth/v1/login', ruta(async (req, res) => {
   res.json({ token: crearToken(fila, SECRETO), user: fila });
 }));
 
-app.get('/auth/v1/me', ruta(async (req, res) => {
+app.get('/api/auth/me', ruta(async (req, res) => {
   const { id } = await exigirSesion(req);
   const [filas] = await pool.query(`SELECT ${ADMIN_PUBLICO} FROM admin_user WHERE id = ?`, [id]);
   res.json({ ...filas[0], id: Number(filas[0].id) });
@@ -502,7 +523,7 @@ app.get('/auth/v1/me', ruta(async (req, res) => {
 
 app.get(['/health', '/api/health'], (_req, res) => res.json({ ok: true }));
 
-app.post('/rest/v1/rpc/:fn', ruta(async (req, res) => {
+app.post('/api/rpc/:fn', ruta(async (req, res) => {
   await exigirSesion(req);
   const fn = RPC[req.params.fn];
   if (!fn) throw new ApiError(404, 'PGRST202', `Could not find the function public.${req.params.fn}`);
@@ -510,7 +531,7 @@ app.post('/rest/v1/rpc/:fn', ruta(async (req, res) => {
   res.json(data);
 }));
 
-app.all('/rest/v1/:table', ruta(async (req, res) => {
+app.all('/api/:table', ruta(async (req, res) => {
   const { table } = req.params;
   tablaValida(table);
   const q = new URL(req.originalUrl, 'http://x').searchParams;
@@ -539,7 +560,8 @@ app.all('/rest/v1/:table', ruta(async (req, res) => {
 
   if (req.method === 'GET' || req.method === 'HEAD') {
     const { sql: rango, offset } = rangoDe(q);
-    const rows = await leer(pool, table, items, where.sql, where.params, buildOrder(table, q.get('order'), meta) + rango);
+    // HEAD solo pide el total: no hace falta leer las filas
+    const rows = req.method === 'HEAD' ? [] : await leer(pool, table, items, where.sql, where.params, buildOrder(table, q.get('order'), meta) + rango);
     const total = quiere(req, 'count=exact') || quiere(req, 'count=planned') || quiere(req, 'count=estimated')
       ? await contar(pool, table, where)
       : null;
@@ -604,7 +626,7 @@ app.all('/rest/v1/:table', ruta(async (req, res) => {
 }));
 
 // ---------------------------------------------------------------------------
-// Storage: archivos en server/uploads/<bucket>/<ruta>
+// Archivos: uploads/<bucket>/<ruta>
 // ---------------------------------------------------------------------------
 
 function rutaSegura(bucket, archivo) {
@@ -637,7 +659,7 @@ async function subir(req, res) {
   let datos = Buffer.isBuffer(req.body) ? req.body : null;
   const tipo = req.get('content-type') ?? '';
   if (datos && tipo.startsWith('multipart/form-data')) {
-    // supabase-js envía el archivo en un formulario con campo sin nombre
+    // También acepta el archivo dentro de un formulario (multipart)
     const form = await new Response(datos, { headers: { 'content-type': tipo } }).formData();
     const archivoForm = [...form.values()].find((v) => typeof v === 'object');
     datos = archivoForm ? Buffer.from(await archivoForm.arrayBuffer()) : null;
@@ -649,25 +671,25 @@ async function subir(req, res) {
   if (!reemplazar && fs.existsSync(destino)) throw new ApiError(409, 'Duplicate', 'The resource already exists');
   fs.mkdirSync(path.dirname(destino), { recursive: true });
   fs.writeFileSync(destino, datos);
-  res.json({ Key: `${bucket}/${archivo}`, Id: archivo });
+  res.json({ ruta: archivo, url: `/uploads/${bucket}/${archivo}` });
 }
 
 const cuerpoCrudo = express.raw({ type: () => true, limit: '50mb' });
-app.post('/storage/v1/object/:bucket/*', cuerpoCrudo, errorStorage(subir));
-app.put('/storage/v1/object/:bucket/*', cuerpoCrudo, errorStorage(subir));
+app.post('/api/archivos/:bucket/*', cuerpoCrudo, errorStorage(subir));
+app.put('/api/archivos/:bucket/*', cuerpoCrudo, errorStorage(subir));
 
-app.get(['/storage/v1/object/public/:bucket/*', '/storage/v1/object/:bucket/*'], errorStorage(async (req, res) => {
+app.get('/uploads/:bucket/*', errorStorage(async (req, res) => {
   const destino = rutaSegura(req.params.bucket, req.params[0]);
   if (!fs.existsSync(destino) || !fs.statSync(destino).isFile()) throw new ApiError(404, 'not_found', 'Object not found');
   res.set('X-Content-Type-Options', 'nosniff');
   res.sendFile(destino, { maxAge: '7d' });
 }));
 
-app.delete('/storage/v1/object/:bucket', errorStorage(async (req, res) => {
+app.delete('/api/archivos/:bucket', errorStorage(async (req, res) => {
   await exigirSesion(req);
   const { bucket } = req.params;
   const borrados = [];
-  for (const p of req.body?.prefixes ?? []) {
+  for (const p of req.body?.rutas ?? []) {
     const destino = rutaSegura(bucket, p);
     if (fs.existsSync(destino)) {
       fs.unlinkSync(destino);
@@ -678,15 +700,25 @@ app.delete('/storage/v1/object/:bucket', errorStorage(async (req, res) => {
 }));
 
 // ---------------------------------------------------------------------------
-// Edge Functions: las de WhatsApp solo existen en Supabase (necesitan internet)
+// WhatsApp (BuilderBot): ver src/whatsapp.js
 // ---------------------------------------------------------------------------
 
-app.all('/functions/v1/:name', (req, res) => {
-  res.json({ ok: false, local: true, mensaje: `La función ${req.params.name} solo está disponible en Supabase` });
-});
+const whatsapp = crearWhatsApp({ pool, emitirFila });
+const formulario = express.urlencoded({ extended: false });
+app.post('/webhooks/whatsapp', ruta(whatsapp.webhook));
+app.all('/webhooks/identificar', formulario, ruta(whatsapp.identificar));
+const retroYPrompt = crearRetroYPrompt({ pool, exigirModulo });
+app.get('/api/whatsapp/retroalimentacion', ruta(retroYPrompt.retroalimentacion));
+app.post('/api/whatsapp/retroalimentacion/:eventoId', ruta(retroYPrompt.revisar));
+app.post('/api/whatsapp/prompt/estado', ruta(retroYPrompt.estadoPrompt));
+app.post('/api/whatsapp/prompt/publicar', ruta(retroYPrompt.publicarPrompt));
+app.post('/api/whatsapp/notificar-estado', ruta(async (req, res) => {
+  await exigirSesion(req);
+  await whatsapp.notificarEstado(req, res);
+}));
 
 // ---------------------------------------------------------------------------
-// Webhook directo de BuilderBot: BuilderBot -> API local -> MySQL
+// Webhook simple de BuilderBot: crea un reporte con los datos que envía el flujo
 // ---------------------------------------------------------------------------
 
 app.post('/webhooks/builderbot/report', ruta(async (req, res) => {
@@ -698,13 +730,23 @@ app.post('/webhooks/builderbot/report', ruta(async (req, res) => {
 
   const body = req.body ?? {};
   const values = body.data && typeof body.data === 'object' ? { ...body, ...body.data } : body;
-  const formData = values.form_data && typeof values.form_data === 'object'
-    ? values.form_data
-    : {};
+  // form_data puede llegar como objeto o como texto JSON (campo "raw" de BuilderBot)
+  let formData = {};
+  if (values.form_data && typeof values.form_data === 'object') formData = values.form_data;
+  else if (typeof values.form_data === 'string') {
+    try {
+      const leido = JSON.parse(values.form_data);
+      if (leido && typeof leido === 'object') formData = leido;
+    } catch {
+      // texto que no es JSON: se ignora
+    }
+  }
 
   let areaId = Number(values.area_id ?? values.areaId ?? values.area?.id);
-  if (!areaId && (values.area_name || values.areaName || values.area)) {
-    const areaName = String(values.area_name ?? values.areaName ?? values.area);
+  // BuilderBot a veces pone el nombre del área en area_id ("DTI")
+  const nombreEnId = !areaId && typeof values.area_id === 'string' && values.area_id.trim() ? values.area_id.trim() : null;
+  if (!areaId && (values.area_name || values.areaName || values.area || nombreEnId)) {
+    const areaName = String(values.area_name ?? values.areaName ?? values.area ?? nombreEnId);
     const [areas] = await pool.query(
       'SELECT id FROM areas WHERE name = ? OR name LIKE ? LIMIT 1',
       [areaName, `%${areaName}%`],
@@ -806,7 +848,7 @@ if (fs.existsSync(path.join(WEB_DIR, 'index.html'))) {
     },
   }));
   // Cualquier otra ruta que no sea de la API es una página de la app (React Router)
-  app.get(/^\/(?!rest\/|storage\/|auth\/|functions\/|realtime\/|webhooks\/).*/, (_req, res) => {
+  app.get(/^\/(?!api\/|uploads\/|realtime|webhooks\/).*/, (_req, res) => {
     res.set('Cache-Control', 'no-cache');
     res.sendFile(path.join(WEB_DIR, 'index.html'));
   });
@@ -818,11 +860,10 @@ if (fs.existsSync(path.join(WEB_DIR, 'index.html'))) {
 // Arranque
 // ---------------------------------------------------------------------------
 
-/** En un servidor nuevo crea las tablas (sql/schema.sql) en la base configurada */
+/** Crea las tablas que falten (sql/schema.sql solo usa CREATE … IF NOT EXISTS) en la base configurada */
 async function crearTablasSiFaltan() {
   await cargarEstructura();
-  if (Object.keys(meta.columns).length) return;
-  console.log('Base de datos vacía: creando tablas…');
+  const antes = Object.keys(meta.columns).length;
   const sql = fs.readFileSync(path.join(ROOT, 'sql', 'schema.sql'), 'utf8')
     .replace(/^CREATE DATABASE[^;]*;/m, '')
     .replace(/^USE [^;]*;/m, '');
@@ -830,6 +871,41 @@ async function crearTablasSiFaltan() {
   await conn.query(sql);
   await conn.end();
   await cargarEstructura();
+  const nuevas = Object.keys(meta.columns).length - antes;
+  if (nuevas > 0) console.log(`Tablas creadas: ${nuevas}`);
+}
+
+/**
+ * Cambios de estructura en bases que ya existían (CREATE TABLE IF NOT EXISTS no agrega columnas).
+ * Cada migración corre una sola vez: cuando falta su columna.
+ */
+const INSTRUCCIONES_INICIALES = {
+  'Mantenimiento e Infraestructura': 'Pide la ubicación (para que el equipo llegue al lugar).',
+  Limpieza: 'Pide la ubicación (para que el equipo llegue al lugar).',
+  'Centro Médico': 'Pide la ubicación (para que el equipo llegue al lugar).',
+  'Seguridad y Salud en el Trabajo': 'Pide la ubicación (para que el equipo llegue al lugar).',
+  'Mesa de Servicio': 'No pidas ubicación: son problemas de cuentas, sistemas o trámites.',
+  'Plataformas de Aprendizaje': 'No pidas ubicación: son problemas de cuentas, sistemas o trámites.',
+  'Asuntos Académicos': 'No pidas ubicación: son problemas de cuentas, sistemas o trámites.',
+  'Laboratorios de Cómputo':
+    'Úsala para cualquier problema dentro de un laboratorio de cómputo. Pide la ubicación. Información adicional: déjala vacía salvo que el usuario dé datos útiles por su cuenta.',
+  'Soporte Técnico': 'Pide la ubicación.',
+  'Infraestructura TI':
+    'Pide la ubicación. Si es una cámara, en Información adicional anota "ID de cámara: [valor o vacío]"; si no sabe la IP, anota "IP de cámara: vacío".',
+};
+
+async function migrar() {
+  if (!meta.columns.areas?.en_bot) {
+    await pool.query('ALTER TABLE areas ADD COLUMN en_bot TINYINT(1) NOT NULL DEFAULT 1, ADD COLUMN instrucciones_bot TEXT NULL');
+    // Las áreas que no estaban en el prompt anterior quedan fuera del bot (se activan desde el panel)
+    const [areas] = await pool.query('SELECT id, name FROM areas');
+    for (const a of areas) {
+      const texto = INSTRUCCIONES_INICIALES[a.name];
+      await pool.query('UPDATE areas SET en_bot = ?, instrucciones_bot = ? WHERE id = ?', [texto ? 1 : 0, texto ?? null, a.id]);
+    }
+    console.log('Migración: áreas con datos para el asistente de WhatsApp');
+    await cargarEstructura();
+  }
 }
 
 /** Cifra las contraseñas que aún estén en texto plano y crea el primer super admin si no hay ninguno */
@@ -851,6 +927,7 @@ async function prepararAdministradores() {
 }
 
 await crearTablasSiFaltan();
+await migrar();
 await prepararAdministradores();
 const server = http.createServer(app);
 iniciarRealtime(server);

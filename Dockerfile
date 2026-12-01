@@ -14,7 +14,7 @@ WORKDIR /web
 COPY sistema-de-gestion/package*.json ./
 RUN npm ci
 COPY sistema-de-gestion/ ./
-RUN npm run build:mysql
+RUN npm run build
 
 # --- 2. API ------------------------------------------------------------------
 FROM node:22-alpine

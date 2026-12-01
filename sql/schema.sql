@@ -1,6 +1,5 @@
 -- Estructura de la base de datos del sistema en MySQL 8.
--- Es la misma estructura que usa Supabase (PostgreSQL), adaptada a MySQL.
--- Se ejecuta con: npm run mysql:init
+-- La API la aplica sola al arrancar (crea las tablas que falten). También: npm run db:init
 
 CREATE DATABASE IF NOT EXISTS sistema_gestion CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci;
 USE sistema_gestion;
@@ -12,6 +11,9 @@ CREATE TABLE IF NOT EXISTS areas (
   image_url        TEXT NULL,
   encargado_email  VARCHAR(255) NULL,
   encargado_nombre VARCHAR(255) NULL,
+  -- Asistente de WhatsApp: si el bot puede asignar reportes a esta área y qué datos debe pedir
+  en_bot            TINYINT(1) NOT NULL DEFAULT 1,
+  instrucciones_bot TEXT NULL,
   created_at       DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6)
 );
 
@@ -199,4 +201,15 @@ CREATE TABLE IF NOT EXISTS whatsapp_eventos (
   payload     JSON NOT NULL,
   recibido_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
   INDEX whatsapp_eventos_recibido_idx (recibido_at)
+);
+
+-- Revisión de mensajes que el bot no pudo resolver (retroalimentación del prompt)
+CREATE TABLE IF NOT EXISTS whatsapp_revisiones (
+  evento_id    BIGINT PRIMARY KEY,
+  estado       VARCHAR(20) NOT NULL DEFAULT 'pendiente',
+  nota         TEXT NULL,
+  revisado_por VARCHAR(255) NULL,
+  updated_at   DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
+  CONSTRAINT whatsapp_revisiones_estado_check CHECK (estado IN ('pendiente', 'resuelto', 'ignorado')),
+  CONSTRAINT fk_revisiones_evento FOREIGN KEY (evento_id) REFERENCES whatsapp_eventos(id) ON DELETE CASCADE
 );

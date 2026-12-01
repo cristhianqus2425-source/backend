@@ -1,24 +1,37 @@
 # sistema-de-gestion-api
 
-API con **MySQL** para el sistema de gestión de reportes de la UPeU Juliaca.
-
-Habla el mismo protocolo que Supabase (datos, archivos y tiempo real). Por eso el
-frontend (`sistema-de-gestion`) funciona igual: solo apunta a esta API. En el servidor,
-la API también sirve la página, así que todo queda en un solo dominio.
+API con **MySQL** del sistema de gestión de reportes de la UPeU Juliaca: datos,
+imágenes, cambios en vivo, inicio de sesión y WhatsApp (BuilderBot). En el servidor
+también sirve la página (`sistema-de-gestion`), así que todo queda en un solo dominio.
 
 ## Estructura
 
 | Ruta | Contenido |
 |---|---|
 | `sql/schema.sql` | Tablas y vista de la base `sistema_gestion` |
-| `src/index.js` | Servidor: REST, archivos, tiempo real y funciones |
-| `src/postgrest.js` | Traduce las consultas de supabase-js a SQL de MySQL |
+| `src/index.js` | Servidor: datos, imágenes, tiempo real y página |
+| `src/postgrest.js` | Traduce los filtros de la URL (`?columna=eq.valor`) a SQL |
 | `src/seguridad.js` | Contraseñas cifradas, sesiones y quién puede hacer qué |
-| `src/init-db.js` | Crea las tablas |
-| `src/migrar-datos.js` | Copia los datos de Supabase a MySQL |
-| `uploads/` | Fotos subidas |
+| `src/whatsapp.js`, `src/ticket.js` | BuilderBot: identificar, crear reportes, avisos, encuesta y prompt |
+| `src/retro.js` | Retroalimentación: mensajes que el bot no supo resolver |
+| `src/init-db.js` | Crea las tablas a mano (la API también lo hace al arrancar) |
+| `uploads/` | Imágenes subidas |
 | `scripts/respaldo.sh` | Respaldo de los datos para llevarlos a otro servidor |
 | `Dockerfile`, `docker-compose.yml` | Despliegue en un servidor |
+
+## Rutas
+
+| Ruta | Para qué |
+|---|---|
+| `POST /api/auth/login`, `GET /api/auth/me` | Sesión del panel |
+| `/api/<tabla>`, `POST /api/rpc/<función>` | Datos |
+| `POST /api/archivos/images/<ruta>` → `GET /uploads/images/<ruta>` | Subir y ver imágenes |
+| `/realtime` (WebSocket) | Cambios en vivo para el panel |
+| `POST /webhooks/whatsapp` | Eventos de BuilderBot |
+| `GET/POST /webhooks/identificar` | BuilderBot pregunta quién escribe |
+| `POST /api/whatsapp/notificar-estado` | El panel avisa por WhatsApp un cambio de estado |
+| `GET /api/whatsapp/retroalimentacion?dias=30` | Mensajes que el bot no resolvió (panel → WhatsApp → Retroalimentación) |
+| `POST /api/whatsapp/prompt/estado`, `/publicar` | ¿BuilderBot tiene el prompt actual? Publicarlo |
 
 ## Primera vez
 
@@ -26,14 +39,8 @@ la API también sirve la página, así que todo queda en un solo dominio.
    - **macOS:** `brew install mysql@8.4` (se enciende con `npm run db:start` y se apaga con `npm run db:stop`).
    - **Windows:** crea la carpeta de datos en `%USERPROFILE%\mysql` (con `my.ini`) y usa `npm run db:start:win`.
 2. Copia `.env.example` como `.env` y completa los valores.
-3. Ejecuta:
-
-```bash
-npm install
-npm run db:start     # deja MySQL encendido (en otra terminal)
-npm run db:init      # crea las tablas
-npm run db:migrar    # copia los datos de Supabase (borra lo que haya en MySQL)
-```
+3. `npm install` y `npm start`: la API crea las tablas que falten. Para crear el primer
+   super admin en una base vacía, define `ADMIN_EMAIL` y `ADMIN_PASSWORD` en el `.env`.
 
 ## Para trabajar
 
@@ -42,18 +49,53 @@ npm run db:start     # 1. MySQL
 npm start            # 2. API en http://localhost:3001
 ```
 
-Y en el proyecto del frontend: `npm run dev:mysql` → http://localhost:5173
+Y en el proyecto del frontend: `npm run dev` → http://localhost:5173
+(Vite le pasa a la API las rutas `/api`, `/uploads` y `/realtime`).
+
+## WhatsApp (BuilderBot)
+
+En el `.env`: `BUILDERBOT_WEBHOOK_SECRET` (una clave que inventas) y `BUILDERBOT_API_KEY`
+(la de tu proyecto en BuilderBot). En BuilderBot:
+
+1. **Webhook** (eventos): `https://<dominio>/webhooks/whatsapp`, con la cabecera
+   `x-webhook-secret: <BUILDERBOT_WEBHOOK_SECRET>`.
+2. **Nodo "Solicitud HTTP"** antes del asistente de IA: `POST https://<dominio>/webhooks/identificar`,
+   misma cabecera, cuerpo `from = {from}` y `texto = <mensaje>`. Responde
+   `{encontrado} {tipo} {nombre} {primer_nombre} {carrera} {mensaje} {contexto}`.
+3. La IA muestra un resumen con *"será atendida por el Área de …"*; cuando el bot dice
+   *"Estamos registrando tu reporte"*, la API crea el reporte y responde con su número.
+4. Al cambiar el estado en el panel, la API avisa por WhatsApp. Al resolverse, envía
+   una encuesta del 1 al 5 y guarda la respuesta en el reporte.
+5. Si cambias la URL del webhook, **reinicia el bot** (BuilderBot lee la URL al encenderse).
+
+### Prompt siempre actualizado
+
+El prompt se arma en el panel con **Áreas** (las marcadas «Visible en el bot», con su
+descripción y «Qué datos debe pedir el bot»), **Pabellones** y la configuración de **Chatbot**.
+Cuando algo cambia, el panel muestra un aviso arriba hasta que se vuelva a publicar.
+
+- Con `BUILDERBOT_PROJECT_ID` y `BUILDERBOT_ASSISTANT_ID` (el ID del nodo del asistente de IA),
+  el sistema lee el prompt real de BuilderBot, lo compara y lo actualiza con un botón.
+- Sin ellos, compara con la última versión que se marcó como pegada en BuilderBot.
+
+### Retroalimentación
+
+Panel → WhatsApp → **Retroalimentación del bot**: casos en que el bot respondió fuera de
+alcance o que no entendió (frases fijas del bloque «Cuando no puedas ayudar» del prompt),
+no respondió, la persona abandonó, el reporte no se pudo registrar o el código no existe.
+Cada caso se marca como resuelto o ignorado, con una nota.
 
 ## Seguridad
 
 - Las contraseñas se guardan cifradas (scrypt) y nunca salen de la API.
-- El panel inicia sesión en `POST /auth/v1/login` y recibe un token que dura 12 horas.
+- El panel inicia sesión en `POST /api/auth/login` y recibe un token que dura 12 horas.
 - Sin sesión (vista pública) solo se puede: leer áreas, campos, opciones, pabellones,
   salones y la configuración del chatbot; buscar **un** alumno o docente por DNI/código
   exacto; ver los reportes de un código; enviar reportes y subir imágenes.
 - Con sesión: todo lo demás. Cuentas y permisos (`admin_user`, `admin_modules`,
   `user_areas`) solo los cambia el super admin.
-- Los cambios en vivo (Realtime) solo llegan a quien tiene sesión.
+- Los cambios en vivo solo llegan a quien tiene sesión.
+- Los webhooks de BuilderBot exigen la cabecera `x-webhook-secret`.
 - Solo se aceptan imágenes (jpg, png, webp, gif) de hasta 10 MB.
 
 ## Subir a un servidor (Docker)
@@ -98,7 +140,7 @@ Para actualizar después: `git pull` en las dos carpetas y repite
 
 ```bash
 # frontend
-cd sistema-de-gestion && npm ci && npm run build:mysql
+cd sistema-de-gestion && npm ci && npm run build
 # API (sirve la carpeta sistema-de-gestion/dist)
 cd ../backend && npm ci --omit=dev
 NODE_ENV=production JWT_SECRET=... MYSQL_HOST=... MYSQL_USER=... MYSQL_PASSWORD=... \
@@ -109,10 +151,4 @@ Pon un proxy con HTTPS (nginx o Caddy) delante del puerto 3001.
 
 ## Notas
 
-- Al copiar desde Supabase (`db:migrar`), los administradores entran con su correo y la
-  contraseña `LOCAL_ADMIN_PASSWORD` del `.env` (las contraseñas reales no se copian).
-  El super admin puede cambiarlas luego desde *Usuarios y permisos*.
-- Las imágenes antiguas siguen guardadas en Supabase: si se elimina ese proyecto, dejarán de verse.
-- WhatsApp/BuilderBot: apunta su webhook a `https://<dominio>/webhooks/builderbot/report`
-  con la cabecera `x-webhook-secret` (= `BUILDERBOT_WEBHOOK_SECRET`).
 - Pruebas: `npm test`

@@ -2,7 +2,7 @@
   "name": "sistema-de-gestion-api",
   "version": "1.0.0",
   "private": true,
-  "description": "API local con MySQL para el sistema de gestión de reportes UPeU Juliaca (reemplaza a Supabase en modo local)",
+  "description": "API con MySQL del sistema de gestión de reportes UPeU Juliaca (datos, imágenes, tiempo real y WhatsApp)",
   "type": "module",
   "engines": {
     "node": ">=22"
@@ -13,7 +13,6 @@
     "test": "node --test \"src/**/*.test.js\"",
     "db:start": "brew services start mysql@8.4",
     "db:init": "node src/init-db.js",
-    "db:migrar": "node src/migrar-datos.js",
     "db:start:win": "\"C:\\Program Files\\MySQL\\MySQL Server 8.4\\bin\\mysqld.exe\" --defaults-file=\"%USERPROFILE%\\mysql\\my.ini\" --console",
     "db:stop": "brew services stop mysql@8.4",
     "db:respaldo": "bash scripts/respaldo.sh"
