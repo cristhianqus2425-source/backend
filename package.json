@@ -15,7 +15,8 @@
     "db:init": "node src/init-db.js",
     "db:start:win": "\"C:\\Program Files\\MySQL\\MySQL Server 8.4\\bin\\mysqld.exe\" --defaults-file=\"%USERPROFILE%\\mysql\\my.ini\" --console",
     "db:stop": "brew services stop mysql@8.4",
-    "db:respaldo": "bash scripts/respaldo.sh"
+    "db:respaldo": "bash scripts/respaldo.sh",
+    "servidor:preparar": "bash scripts/preparar-subida.sh"
   },
   "dependencies": {
     "cors": "2.8.5",

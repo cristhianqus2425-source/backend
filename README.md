@@ -100,8 +100,32 @@ Cada caso se marca como resuelto o ignorado, con una nota.
 
 ## Subir a un servidor (Docker)
 
-Sirve para cualquier servidor con Docker: un VPS (DigitalOcean, Hetzner, Contabo,
-Oracle Cloud, AWS Lightsail…) o un servidor de la universidad.
+Sirve para cualquier servidor Ubuntu/Debian: un VPS (Oracle Cloud, Azure, DigitalOcean,
+Google Cloud…) o un servidor de la universidad. MySQL no se instala aparte: corre en
+Docker dentro del mismo servidor y los datos se pasan con un respaldo.
+
+### Forma rápida (con los scripts)
+
+1. **En tu computadora**, arma el paquete (respaldo nuevo + fotos + `.env.produccion`
+   con claves nuevas y los datos de BuilderBot de tu `.env`) y cópialo al servidor:
+   ```bash
+   npm run servidor:preparar          # → paquete-servidor/paquete.tar.gz
+   scp -i llave.key paquete-servidor/paquete.tar.gz ubuntu@IP:~/
+   ```
+2. **En el servidor** (por SSH):
+   ```bash
+   git clone <repo-backend> backend
+   git clone <repo-frontend> sistema-de-gestion
+   bash backend/scripts/instalar-servidor.sh ~/paquete.tar.gz
+   ```
+   Instala Docker, crea swap si hay poca RAM, abre los puertos 80/443 del sistema,
+   pone `DOMINIO=<IP>.sslip.io` (HTTPS gratis sin comprar dominio), enciende todo,
+   carga los datos y las fotos, y muestra la dirección final y la del webhook.
+3. En el panel de la nube abre los puertos **80 y 443** (en Oracle: *Security List* de la
+   VCN). Luego en BuilderBot pon `https://<IP>.sslip.io/webhooks/whatsapp` y reinicia el bot.
+4. Borra `paquete.tar.gz` del servidor y de tu computadora: tiene DNIs y claves.
+
+### Paso a paso (sin los scripts)
 
 1. **En tu computadora**, haz un respaldo de los datos:
    ```bash

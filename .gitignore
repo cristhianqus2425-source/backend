@@ -5,3 +5,4 @@ uploads/*
 *.log
 .env.produccion
 respaldos/
+paquete-servidor/
