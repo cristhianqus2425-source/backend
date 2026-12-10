@@ -15,10 +15,12 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
-import mysql from 'mysql2/promise';
 import { WebSocketServer } from 'ws';
 import { crearRetroYPrompt, crearWhatsApp } from './whatsapp.js';
+import { prepararAdministradores } from './db/administradores.js';
+import { ROOT, pool } from './db/conexion.js';
+import { cargarEstructura, meta } from './db/estructura.js';
+import { migrar } from './db/migraciones.js';
 import {
   ApiError,
   buildOrder,
@@ -33,7 +35,6 @@ import {
   autorizarTabla,
   cifrarPassword,
   crearToken,
-  esHash,
   leerToken,
   mencionaPassword,
   tablasEmbebidas,
@@ -41,8 +42,6 @@ import {
   verificarPassword,
 } from './seguridad.js';
 
-const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-if (fs.existsSync(path.join(ROOT, '.env'))) process.loadEnvFile(path.join(ROOT, '.env'));
 
 const PRODUCCION = process.env.NODE_ENV === 'production';
 const PORT = Number(process.env.PORT ?? process.env.API_PORT ?? 3001);
@@ -59,73 +58,6 @@ if (!SECRETO || SECRETO.length < 32) {
   }
   SECRETO = crypto.randomBytes(32).toString('hex');
   console.warn('Aviso: sin JWT_SECRET en .env; las sesiones se cierran al reiniciar la API.');
-}
-
-// ---------------------------------------------------------------------------
-// Conexión a MySQL
-// ---------------------------------------------------------------------------
-
-const CONEXION = {
-  host: process.env.MYSQL_HOST ?? '127.0.0.1',
-  port: Number(process.env.MYSQL_PORT ?? 3306),
-  user: process.env.MYSQL_USER ?? 'root',
-  password: process.env.MYSQL_PASSWORD ?? '',
-  database: process.env.MYSQL_DATABASE ?? 'sistema_gestion',
-};
-
-const pool = mysql.createPool({
-  ...CONEXION,
-  connectionLimit: 10,
-  timezone: 'Z',
-  charset: 'utf8mb4',
-  // Igual que PostgreSQL: booleanos como true/false y fechas en ISO 8601
-  typeCast(field, next) {
-    if (field.type === 'TINY' && field.length === 1) {
-      const v = field.string();
-      return v === null ? null : v === '1';
-    }
-    if (field.type === 'DATETIME' || field.type === 'TIMESTAMP') {
-      const v = field.string();
-      return v === null ? null : v.replace(' ', 'T') + '+00:00';
-    }
-    if (field.type === 'DATE') return field.string();
-    return next();
-  },
-});
-pool.pool.on('connection', (conn) => conn.query("SET time_zone = '+00:00'"));
-
-/** Estructura de la base: columnas, tipos, llaves primarias y foráneas */
-const meta = { columns: {}, pks: {}, fks: {}, autoInc: {} };
-
-function tipoDe(dataType, columnType) {
-  if (columnType === 'tinyint(1)') return 'bool';
-  if (dataType === 'datetime' || dataType === 'timestamp') return 'datetime';
-  if (dataType === 'date') return 'date';
-  if (dataType === 'json') return 'json';
-  if (/int|decimal|float|double/.test(dataType)) return 'number';
-  return 'string';
-}
-
-async function cargarEstructura() {
-  const db = process.env.MYSQL_DATABASE ?? 'sistema_gestion';
-  const [cols] = await pool.query(
-    `SELECT TABLE_NAME t, COLUMN_NAME c, DATA_TYPE dt, COLUMN_TYPE ct, COLUMN_KEY k, EXTRA e
-       FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = ? ORDER BY ORDINAL_POSITION`,
-    [db],
-  );
-  const [fks] = await pool.query(
-    `SELECT TABLE_NAME t, COLUMN_NAME c, REFERENCED_TABLE_NAME rt, REFERENCED_COLUMN_NAME rc
-       FROM information_schema.KEY_COLUMN_USAGE
-      WHERE TABLE_SCHEMA = ? AND REFERENCED_TABLE_NAME IS NOT NULL`,
-    [db],
-  );
-  for (const k of Object.keys(meta)) meta[k] = {};
-  for (const r of cols) {
-    (meta.columns[r.t] ??= {})[r.c] = { type: tipoDe(r.dt, r.ct) };
-    if (r.k === 'PRI') (meta.pks[r.t] ??= []).push(r.c);
-    if (/auto_increment/i.test(r.e)) meta.autoInc[r.t] = r.c;
-  }
-  for (const r of fks) (meta.fks[r.t] ??= []).push({ column: r.c, refTable: r.rt, refColumn: r.rc });
 }
 
 function tablaValida(table) {
@@ -860,75 +792,9 @@ if (fs.existsSync(path.join(WEB_DIR, 'index.html'))) {
 // Arranque
 // ---------------------------------------------------------------------------
 
-/** Crea las tablas que falten (sql/schema.sql solo usa CREATE … IF NOT EXISTS) en la base configurada */
-async function crearTablasSiFaltan() {
-  await cargarEstructura();
-  const antes = Object.keys(meta.columns).length;
-  const sql = fs.readFileSync(path.join(ROOT, 'sql', 'schema.sql'), 'utf8')
-    .replace(/^CREATE DATABASE[^;]*;/m, '')
-    .replace(/^USE [^;]*;/m, '');
-  const conn = await mysql.createConnection({ ...CONEXION, multipleStatements: true });
-  await conn.query(sql);
-  await conn.end();
-  await cargarEstructura();
-  const nuevas = Object.keys(meta.columns).length - antes;
-  if (nuevas > 0) console.log(`Tablas creadas: ${nuevas}`);
-}
-
-/**
- * Cambios de estructura en bases que ya existían (CREATE TABLE IF NOT EXISTS no agrega columnas).
- * Cada migración corre una sola vez: cuando falta su columna.
- */
-const INSTRUCCIONES_INICIALES = {
-  'Mantenimiento e Infraestructura': 'Pide la ubicación (para que el equipo llegue al lugar).',
-  Limpieza: 'Pide la ubicación (para que el equipo llegue al lugar).',
-  'Centro Médico': 'Pide la ubicación (para que el equipo llegue al lugar).',
-  'Seguridad y Salud en el Trabajo': 'Pide la ubicación (para que el equipo llegue al lugar).',
-  'Mesa de Servicio': 'No pidas ubicación: son problemas de cuentas, sistemas o trámites.',
-  'Plataformas de Aprendizaje': 'No pidas ubicación: son problemas de cuentas, sistemas o trámites.',
-  'Asuntos Académicos': 'No pidas ubicación: son problemas de cuentas, sistemas o trámites.',
-  'Laboratorios de Cómputo':
-    'Úsala para cualquier problema dentro de un laboratorio de cómputo. Pide la ubicación. Información adicional: déjala vacía salvo que el usuario dé datos útiles por su cuenta.',
-  'Soporte Técnico': 'Pide la ubicación.',
-  'Infraestructura TI':
-    'Pide la ubicación. Si es una cámara, en Información adicional anota "ID de cámara: [valor o vacío]"; si no sabe la IP, anota "IP de cámara: vacío".',
-};
-
-async function migrar() {
-  if (!meta.columns.areas?.en_bot) {
-    await pool.query('ALTER TABLE areas ADD COLUMN en_bot TINYINT(1) NOT NULL DEFAULT 1, ADD COLUMN instrucciones_bot TEXT NULL');
-    // Las áreas que no estaban en el prompt anterior quedan fuera del bot (se activan desde el panel)
-    const [areas] = await pool.query('SELECT id, name FROM areas');
-    for (const a of areas) {
-      const texto = INSTRUCCIONES_INICIALES[a.name];
-      await pool.query('UPDATE areas SET en_bot = ?, instrucciones_bot = ? WHERE id = ?', [texto ? 1 : 0, texto ?? null, a.id]);
-    }
-    console.log('Migración: áreas con datos para el asistente de WhatsApp');
-    await cargarEstructura();
-  }
-}
-
-/** Cifra las contraseñas que aún estén en texto plano y crea el primer super admin si no hay ninguno */
-async function prepararAdministradores() {
-  const [filas] = await pool.query('SELECT id, password FROM admin_user');
-  for (const f of filas.filter((x) => !esHash(x.password))) {
-    await pool.query('UPDATE admin_user SET password = ? WHERE id = ?', [cifrarPassword(f.password), f.id]);
-  }
-  if (filas.some((x) => !esHash(x.password))) console.log(`Contraseñas cifradas: ${filas.filter((x) => !esHash(x.password)).length}`);
-
-  const email = process.env.ADMIN_EMAIL;
-  const password = process.env.ADMIN_PASSWORD;
-  if (!filas.length && email && password) {
-    await pool.query("INSERT INTO admin_user (email, password, name, role) VALUES (?, ?, 'Administrador', 'super_admin')", [email, cifrarPassword(password)]);
-    console.log(`Primer super admin creado: ${email}`);
-  } else if (!filas.length) {
-    console.warn('No hay administradores. Define ADMIN_EMAIL y ADMIN_PASSWORD para crear el primero.');
-  }
-}
-
-await crearTablasSiFaltan();
 await migrar();
-await prepararAdministradores();
+await cargarEstructura();
+await prepararAdministradores(pool);
 const server = http.createServer(app);
 iniciarRealtime(server);
 server.listen(PORT, () => {

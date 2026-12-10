@@ -26,7 +26,7 @@ WORKDIR /app
 COPY backend/package*.json ./
 RUN npm ci --omit=dev
 COPY backend/src ./src
-COPY backend/sql ./sql
+COPY backend/db ./db
 COPY --from=web /web/dist ./web
 RUN mkdir -p /app/uploads && chown -R node:node /app/uploads
 USER node

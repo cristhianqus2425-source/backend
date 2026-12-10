@@ -8,13 +8,13 @@ también sirve la página (`sistema-de-gestion`), así que todo queda en un solo
 
 | Ruta | Contenido |
 |---|---|
-| `sql/schema.sql` | Tablas y vista de la base `sistema_gestion` |
+| `db/migraciones/` | Estructura de la base, en migraciones numeradas (ver [`db/README.md`](db/README.md)) |
+| `src/db/` | Conexión a MySQL, migraciones, lectura de la estructura y primer administrador |
 | `src/index.js` | Servidor: datos, imágenes, tiempo real y página |
 | `src/postgrest.js` | Traduce los filtros de la URL (`?columna=eq.valor`) a SQL |
 | `src/seguridad.js` | Contraseñas cifradas, sesiones y quién puede hacer qué |
 | `src/whatsapp.js`, `src/ticket.js` | BuilderBot: identificar, crear reportes, avisos, encuesta y prompt |
 | `src/retro.js` | Retroalimentación: mensajes que el bot no supo resolver |
-| `src/init-db.js` | Crea las tablas a mano (la API también lo hace al arrancar) |
 | `uploads/` | Imágenes subidas |
 | `scripts/respaldo.sh` | Respaldo de los datos para llevarlos a otro servidor |
 | `Dockerfile`, `docker-compose.yml` | Despliegue en un servidor |
@@ -39,14 +39,23 @@ también sirve la página (`sistema-de-gestion`), así que todo queda en un solo
    - **macOS:** `brew install mysql@8.4` (se enciende con `npm run db:start` y se apaga con `npm run db:stop`).
    - **Windows:** crea la carpeta de datos en `%USERPROFILE%\mysql` (con `my.ini`) y usa `npm run db:start:win`.
 2. Copia `.env.example` como `.env` y completa los valores.
-3. `npm install` y `npm start`: la API crea las tablas que falten. Para crear el primer
-   super admin en una base vacía, define `ADMIN_EMAIL` y `ADMIN_PASSWORD` en el `.env`.
+3. `npm install` y `npm run db:migrar`: crea la base y sus tablas. (La API también
+   aplica las migraciones pendientes al arrancar.) Para crear el primer super admin en
+   una base vacía, define `ADMIN_EMAIL` y `ADMIN_PASSWORD` en el `.env`.
 
 ## Para trabajar
 
 ```bash
 npm run db:start     # 1. MySQL
 npm start            # 2. API en http://localhost:3001
+```
+
+Base de datos:
+
+```bash
+npm run db:estado    # migraciones aplicadas y pendientes
+npm run db:migrar    # aplica las pendientes
+npm run db:respaldo  # copia de los datos en respaldos/
 ```
 
 Y en el proyecto del frontend: `npm run dev` → http://localhost:5173
