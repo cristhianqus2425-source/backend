@@ -20,6 +20,8 @@ import {
   MARCA_RESUMEN,
   capitalizar,
   esConfirmacion,
+  esPreguntaDeEstado,
+  esSaludo,
   normalizar,
   parseCalificacion,
   parseResumen,
@@ -29,6 +31,8 @@ import {
 const BB_API = () => process.env.BUILDERBOT_API_URL ?? 'https://app.builderbot.cloud/api/v2';
 
 export const ESTADOS = { pending: 'Recibido', in_progress: 'En proceso', resolved: 'Resuelto', completed: 'Resuelto' };
+/** Estados en que el caso sigue abierto: mientras tanto el bot recuerda a la persona */
+const ABIERTOS = new Set(['pending', 'in_progress']);
 
 /** Mismas opciones que el selector de tiempo del panel (ModalDetalleReporte) */
 const TIEMPOS = {
@@ -116,7 +120,7 @@ export function crearWhatsApp({ pool, emitirFila }) {
   /** Última identidad conocida para este número */
   async function identidadDe(telefono) {
     const fila = await uno(
-      `SELECT JSON_EXTRACT(payload, '$.identificado') AS id FROM whatsapp_eventos
+      `SELECT JSON_EXTRACT(payload, '$.identificado') AS id, recibido_at FROM whatsapp_eventos
         WHERE telefono = ? AND JSON_UNQUOTE(JSON_EXTRACT(payload, '$.identificado.nombre')) NOT IN ('null', '')
         ORDER BY recibido_at DESC, id DESC LIMIT 1`,
       [telefono],
@@ -127,7 +131,75 @@ export function crearWhatsApp({ pool, emitirFila }) {
       ...id,
       primer_nombre: id.primer_nombre ?? (id.tipo === 'alumno' ? primerNombreAlumno(id.nombre) : id.nombre.split(' ')[0]),
       carrera: id.carrera ?? id.detalle ?? '',
+      identificado_at: fila.recibido_at,
     };
+  }
+
+  // -------------------------------------------------------------------------
+  // Memoria: el último reporte de la persona y si sigue identificada
+  // -------------------------------------------------------------------------
+
+  /** Último reporte de este número (o del alumno/docente que se identificó en él) */
+  async function ultimoReporte(telefono, id = null) {
+    const fila = await uno(
+      `SELECT s.id, s.status, s.form_data, s.created_at, a.name AS area
+         FROM area_submissions s LEFT JOIN areas a ON a.id = s.area_id
+        WHERE JSON_UNQUOTE(JSON_EXTRACT(s.form_data, '$.telefono')) = ?
+           OR (? IS NOT NULL AND s.es_docente = 0 AND s.alumno_codigo = ?)
+           OR (? IS NOT NULL AND s.es_docente = 1 AND s.docente_dni = ?)
+        ORDER BY s.id DESC LIMIT 1`,
+      [telefono, id?.codigo ?? null, id?.codigo ?? null, id?.tipo === 'docente' ? id.dni : null, id?.tipo === 'docente' ? id.dni : null],
+    );
+    if (!fila) return null;
+    const form = (typeof fila.form_data === 'string' ? JSON.parse(fila.form_data) : fila.form_data) ?? {};
+    return { id: Number(fila.id), status: fila.status, area: fila.area, creado: fila.created_at, estimado: texto(form.estimated_time) };
+  }
+
+  /**
+   * La persona sigue identificada mientras tenga un reporte abierto, o si se identificó
+   * después de su último reporte (está registrando uno nuevo). Cuando su caso se resuelve,
+   * vuelve a pedirse el código para reportar otro.
+   */
+  async function sesionDe(telefono) {
+    const id = await identidadDe(telefono);
+    const reporte = await ultimoReporte(telefono, id);
+    if (!id) return { id: null, reporte };
+    const abierto = reporte && ABIERTOS.has(reporte.status);
+    const reciente = !reporte || new Date(id.identificado_at) > new Date(reporte.creado);
+    return { id: abierto || reciente ? id : null, reporte };
+  }
+
+  /** Texto con el estado real del reporte */
+  function textoEstado(r) {
+    const estado = ESTADOS[r.status] ?? r.status;
+    const tiempo = r.status === 'in_progress' && r.estimado ? `\n⏱️ Tiempo estimado: *${TIEMPOS[r.estimado] ?? r.estimado}*` : '';
+    if (ABIERTOS.has(r.status)) {
+      return `📋 Tu reporte *#${r.id}* (${r.area ?? 'el área'}) está: *${estado}*.${tiempo}\nTe avisaremos por aquí cuando cambie.`;
+    }
+    return `📋 Tu reporte *#${r.id}* (${r.area ?? 'el área'}) ya está *${estado === 'Resuelto' ? 'resuelto ✅' : estado}*.\nSi tienes otro problema, envíame tu código de estudiante o DNI (solo números) para registrarlo.`;
+  }
+
+  /** Responde por WhatsApp a "¿cómo va mi reporte?" y recuerda el caso abierto al volver a saludar */
+  async function atenderSeguimiento(telefono, cuerpo, projectId) {
+    const pregunta = esPreguntaDeEstado(cuerpo);
+    if (!pregunta && !esSaludo(cuerpo)) return;
+    const { id, reporte } = await sesionDe(telefono);
+
+    let content = null;
+    if (pregunta) {
+      content = reporte
+        ? textoEstado(reporte)
+        : 'No encontré reportes registrados desde este número. Si quieres reportar un problema, envíame tu código de estudiante o DNI (solo números).';
+    } else if (id && reporte && ABIERTOS.has(reporte.status)) {
+      content = `¡Hola, *${id.primer_nombre}*! 👋 ${textoEstado(reporte)}\nSi es otro problema, cuéntamelo y lo registro.`;
+    }
+    if (!content) return;
+    const envio = await enviarWhatsApp(projectId, telefono, content);
+    await guardarEvento({
+      event_name: pregunta ? 'estado_consultado' : 'caso_abierto_recordado',
+      telefono,
+      payload: { submission_id: reporte?.id ?? null, status: reporte?.status ?? null, content, envio },
+    });
   }
 
   // -------------------------------------------------------------------------
@@ -345,6 +417,7 @@ export function crearWhatsApp({ pool, emitirFila }) {
 
     const nota = eventName === 'message.incoming' ? parseCalificacion(body) : null;
     if (from && nota) await responderEncuesta(from, nota, projectId);
+    else if (from && projectId && eventName === 'message.incoming' && !identificado) await atenderSeguimiento(from, body, projectId);
 
     res.json({ ok: true });
   }
@@ -403,19 +476,28 @@ export function crearWhatsApp({ pool, emitirFila }) {
         };
       }
     } else {
-      const id = telefono ? await identidadDe(telefono) : null;
-      respuesta = id
-        ? {
-            encontrado: true,
-            ...publica(id),
-            mensaje: saludo(id),
-            contexto: `SISTEMA: Usuario ya identificado: ${quien(id)}.${id.tipo === 'docente' ? PRIORIDAD : ''} Llámalo siempre por su nombre: ${id.primer_nombre}. Si te saluda, responde "¡Hola, ${id.primer_nombre}! 👋" y pregúntale qué problema quiere reportar. No le pidas código, nombre ni si es alumno o docente.`,
-          }
-        : {
-            ...vacio,
-            mensaje: 'Por favor, envíame tu código de estudiante o tu DNI (solo números).',
-            contexto: 'SISTEMA: Usuario aún no identificado. Pídele su código de estudiante o su DNI (solo números).',
-          };
+      const { id, reporte } = telefono ? await sesionDe(telefono) : { id: null, reporte: null };
+      const abierto = reporte && ABIERTOS.has(reporte.status);
+      if (id) {
+        const caso = abierto
+          ? ` Tiene abierto el reporte #${reporte.id} (${reporte.area ?? 'sin área'}), estado: ${ESTADOS[reporte.status] ?? reporte.status}. Si pregunta por su reporte, respóndele exactamente: "${textoEstado(reporte)}". Si cuenta un problema nuevo, regístralo sin pedirle el código.`
+          : '';
+        respuesta = {
+          encontrado: true,
+          ...publica(id),
+          mensaje: abierto ? `¡Hola, *${id.primer_nombre}*! 👋 ${textoEstado(reporte)}` : saludo(id),
+          contexto: `SISTEMA: Usuario ya identificado: ${quien(id)}.${id.tipo === 'docente' ? PRIORIDAD : ''}${caso} Llámalo siempre por su nombre: ${id.primer_nombre}. No le pidas código, nombre ni si es alumno o docente.`,
+        };
+      } else {
+        const cerrado = reporte && !abierto
+          ? ` Su último reporte (#${reporte.id}) ya fue resuelto: para reportar otro problema debe identificarse de nuevo.`
+          : '';
+        respuesta = {
+          ...vacio,
+          mensaje: 'Por favor, envíame tu código de estudiante o tu DNI (solo números).',
+          contexto: `SISTEMA: Usuario aún no identificado.${cerrado} Pídele su código de estudiante o su DNI (solo números).`,
+        };
+      }
     }
 
     // Registro para diagnóstico (no se muestra como mensaje en el panel)
@@ -443,7 +525,10 @@ export function crearWhatsApp({ pool, emitirFila }) {
     const t = texto(form.estimated_time) ?? '';
     const tiempo = t ? `\n⏱️ Tiempo estimado: *${TIEMPOS[t] ?? t}*` : '';
     let mensaje = `🔔 Tu reporte *#${r.id}* (${r.area ?? 'el área'}) ahora está: *${ESTADOS[r.status] ?? r.status}*.${r.status === 'in_progress' ? tiempo : ''}`;
-    if (resuelto) mensaje += '\n\n¿Cómo calificarías la atención? Responde con un número del *1* (mala) al *5* (excelente).';
+    if (resuelto) {
+      mensaje += '\n\n¿Cómo calificarías la atención? Responde con un número del *1* (mala) al *5* (excelente).'
+        + '\n\nSi tienes otro problema, envíame tu código de estudiante o DNI (solo números) para registrarlo.';
+    }
 
     const envio = await enviarWhatsApp(projectId, telefono, mensaje);
     await guardarEvento({ event_name: 'estado_notificado', telefono, payload: { submission_id: r.id, status: r.status, envio } });

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
-import { esConfirmacion, parseCalificacion, parseResumen, ubicarEnCampus } from './ticket.js';
+import { esConfirmacion, esPreguntaDeEstado, esSaludo, parseCalificacion, parseResumen, ubicarEnCampus } from './ticket.js';
 
 // Mismo estilo que Vitest para mantener las pruebas legibles
 const expect = (v) => ({ toEqual: (e) => assert.deepEqual(v, e), toBe: (e) => assert.equal(v, e), toBeNull: () => assert.equal(v, null) });
@@ -99,5 +99,31 @@ describe('esConfirmacion', () => {
     expect(esConfirmacion('✅ ¡Listo! Estamos registrando tu reporte.')).toBe(true);
     expect(esConfirmacion('ISSUE_SAVED')).toBe(true);
     expect(esConfirmacion('¿Confirmas esta información?')).toBe(false);
+  });
+});
+
+describe('esPreguntaDeEstado', () => {
+  it('reconoce preguntas por un reporte ya registrado', () => {
+    for (const t of ['aun no vienen', 'Aún no vienen', '¿Cómo va mi reporte?', 'como va mi caso', 'todavía no llegan',
+      '¿Qué pasó con mi reporte?', 'ya lo resolvieron?', '¿cuándo vienen?', 'quiero saber el estado de mi reporte', 'siguen sin venir', 'no vienen', 'todavía no han venido']) {
+      expect(esPreguntaDeEstado(t)).toBe(true);
+    }
+  });
+
+  it('no confunde un problema nuevo con una pregunta de estado', () => {
+    for (const t of ['no hay internet', 'faltan carpetas B 201', 'el proyector no enciende', 'hola', '202321226', 'no', 'si',
+      'tengo problemas con el cable HDMI', 'la tv no funciona', 'no llega internet al aula', 'no llega la señal del wifi']) {
+      expect(esPreguntaDeEstado(t)).toBe(false);
+    }
+  });
+});
+
+describe('esSaludo', () => {
+  it('reconoce saludos', () => {
+    for (const t of ['hola', 'Hola!', 'buenas tardes', 'Buenos días', 'hola, buenas']) expect(esSaludo(t)).toBe(true);
+  });
+
+  it('no toma como saludo un mensaje con contenido', () => {
+    for (const t of ['hola, no hay internet en el B 201', 'no hay internet', '202321226']) expect(esSaludo(t)).toBe(false);
   });
 });

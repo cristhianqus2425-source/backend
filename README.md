@@ -75,7 +75,12 @@ En el `.env`: `BUILDERBOT_WEBHOOK_SECRET` (una clave que inventas) y `BUILDERBOT
    *"Estamos registrando tu reporte"*, la API crea el reporte y responde con su número.
 4. Al cambiar el estado en el panel, la API avisa por WhatsApp. Al resolverse, envía
    una encuesta del 1 al 5 y guarda la respuesta en el reporte.
-5. Si cambias la URL del webhook, **reinicia el bot** (BuilderBot lee la URL al encenderse).
+5. **Memoria y seguimiento:** mientras la persona tenga un reporte abierto (Recibido o
+   En proceso), el sistema la recuerda: si saluda, le recuerda su caso sin pedirle el
+   código; si pregunta *"¿cómo va mi reporte?"* o *"aún no vienen"*, le envía el estado
+   real de su último reporte. Cuando el caso se resuelve, se le vuelve a pedir el código
+   para reportar otro. (Eventos `estado_consultado` y `caso_abierto_recordado`.)
+6. Si cambias la URL del webhook, **reinicia el bot** (BuilderBot lee la URL al encenderse).
 
 ### Prompt siempre actualizado
 

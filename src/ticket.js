@@ -99,3 +99,36 @@ export function parseCalificacion(texto) {
   const m = texto.trim().match(/^([1-5])(\s*(estrellas?|\/\s*5))?$/i);
   return m ? Number(m[1]) : null;
 }
+
+// ---------------------------------------------------------------------------
+// Seguimiento: ¿el mensaje pregunta por un reporte ya registrado o es solo un saludo?
+// ---------------------------------------------------------------------------
+
+const sinTildes = (s) => s.normalize('NFD').replace(/[̀-ͯ]/g, '').toLowerCase();
+
+const PREGUNTAS_DE_ESTADO = [
+  /\b(como|que tal) (va|van|esta|sigue)\b.*\b(reporte|caso|ticket|solicitud|pedido|problema)/,
+  /\b(estado|seguimiento|avance)\b.*\b(reporte|caso|ticket|solicitud)/,
+  /\b(mi|el) (reporte|caso|ticket)\b.*\?/,
+  // "aún no vienen", "todavía no llegan", "siguen sin venir"
+  /\b(aun|todavia) (no )?(vienen|viene|llegan|llega|han venido|ha venido|atienden|atendieron|resuelven|resolvieron|arreglan|arreglaron|solucionan|solucionaron)\b/,
+  /\bsiguen? sin (venir|llegar|atender|arreglar|solucionar|resolver)\b/,
+  // "no vienen", "no han venido" (personas; "no llega internet" es un problema nuevo)
+  /^no (vienen|viene|han venido|ha venido|me atienden|me atendieron|nos atienden)\b/,
+  /\b(cuando|a que hora) (vienen|viene|llegan|van a venir|lo arreglan|lo solucionan|lo resuelven)\b/,
+  /\b(ya|lo) (resolvieron|solucionaron|arreglaron|atendieron)\b/,
+  /\bque paso con (mi|el) (reporte|caso|ticket)/,
+];
+
+/** El usuario pregunta por un reporte que ya registró ("¿cómo va mi reporte?", "aún no vienen") */
+export function esPreguntaDeEstado(texto) {
+  const t = sinTildes(texto ?? '').replace(/[¿?¡!.,]/g, (c) => (c === '?' ? ' ?' : ' ')).replace(/\s+/g, ' ').trim();
+  if (!t || t.length > 160) return false;
+  return PREGUNTAS_DE_ESTADO.some((re) => re.test(t));
+}
+
+/** Mensaje que es solo un saludo ("hola", "buenas tardes") */
+export function esSaludo(texto) {
+  const t = sinTildes(texto ?? '').replace(/[^a-z\s]/g, ' ').replace(/\s+/g, ' ').trim();
+  return /^(hola|holi|ola|buenas|buenos dias|buen dia|buenas tardes|buenas noches|hey|hi|saludos)( (que tal|como estas|buenas|buenos dias|buenas tardes|buenas noches))?$/.test(t);
+}

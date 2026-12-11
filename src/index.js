@@ -657,6 +657,9 @@ if (fs.existsSync(path.join(WEB_DIR, 'index.html'))) {
       if (archivo.includes(`${path.sep}assets${path.sep}`)) res.set('Cache-Control', 'public, max-age=31536000, immutable');
     },
   }));
+  // Un archivo de /assets que no existe (p. ej. de una versión anterior) es 404, no la página:
+  // así el navegador sabe que falló y la app se recarga con la versión nueva
+  app.get('/assets/*', (_req, res) => res.status(404).type('text/plain').send('No encontrado'));
   // Cualquier otra ruta que no sea de la API es una página de la app (React Router)
   app.get(/^\/(?!api\/|uploads\/|realtime|webhooks\/).*/, (_req, res) => {
     res.set('Cache-Control', 'no-cache');
