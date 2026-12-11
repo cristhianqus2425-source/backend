@@ -329,10 +329,6 @@ const RPC = {
     await conn.query('UPDATE area_submissions SET reviewed = 1, reviewed_at = UTC_TIMESTAMP(6), reviewed_by = ? WHERE id = ?', [p_reviewed_by, p_submission_id]);
     return null;
   },
-  async get_unreviewed_count_by_area(conn, { p_area_id }) {
-    const [[{ n }]] = await conn.query('SELECT COUNT(*) n FROM area_submissions WHERE area_id = ? AND reviewed = 0', [p_area_id]);
-    return Number(n);
-  },
 };
 
 // ---------------------------------------------------------------------------
@@ -648,124 +644,6 @@ app.post('/api/whatsapp/notificar-estado', ruta(async (req, res) => {
   await exigirSesion(req);
   await whatsapp.notificarEstado(req, res);
 }));
-
-// ---------------------------------------------------------------------------
-// Webhook simple de BuilderBot: crea un reporte con los datos que envía el flujo
-// ---------------------------------------------------------------------------
-
-app.post('/webhooks/builderbot/report', ruta(async (req, res) => {
-  const secretEsperado = process.env.BUILDERBOT_WEBHOOK_SECRET;
-  if (PRODUCCION && !secretEsperado) throw new ApiError(503, 'PGRST301', 'Falta BUILDERBOT_WEBHOOK_SECRET en el servidor');
-  if (secretEsperado && req.get('x-webhook-secret') !== secretEsperado) {
-    throw new ApiError(401, 'PGRST301', 'Webhook secreto inválido');
-  }
-
-  const body = req.body ?? {};
-  const values = body.data && typeof body.data === 'object' ? { ...body, ...body.data } : body;
-  // form_data puede llegar como objeto o como texto JSON (campo "raw" de BuilderBot)
-  let formData = {};
-  if (values.form_data && typeof values.form_data === 'object') formData = values.form_data;
-  else if (typeof values.form_data === 'string') {
-    try {
-      const leido = JSON.parse(values.form_data);
-      if (leido && typeof leido === 'object') formData = leido;
-    } catch {
-      // texto que no es JSON: se ignora
-    }
-  }
-
-  let areaId = Number(values.area_id ?? values.areaId ?? values.area?.id);
-  // BuilderBot a veces pone el nombre del área en area_id ("DTI")
-  const nombreEnId = !areaId && typeof values.area_id === 'string' && values.area_id.trim() ? values.area_id.trim() : null;
-  if (!areaId && (values.area_name || values.areaName || values.area || nombreEnId)) {
-    const areaName = String(values.area_name ?? values.areaName ?? values.area ?? nombreEnId);
-    const [areas] = await pool.query(
-      'SELECT id FROM areas WHERE name = ? OR name LIKE ? LIMIT 1',
-      [areaName, `%${areaName}%`],
-    );
-    if (areas.length) areaId = Number(areas[0].id);
-  }
-  if (!areaId) throw new ApiError(400, 'PGRST204', 'Se requiere area_id o un nombre de área válido');
-
-  const alumnoCodigo = values.alumno_codigo ?? values.codigo_alumno ?? values.codigo ?? values.code;
-  const alumnoDni = values.alumno_dni ?? values.dni;
-  const docenteDni = values.docente_dni ?? values.docenteDni;
-  const esDocente = values.es_docente === true || values.esDocente === true || Boolean(docenteDni);
-
-  let alumnoId = null;
-  let alumnoNombre = values.alumno_nombre ?? values.nombre_alumno ?? values.nombre ?? null;
-  let dni = alumnoDni ? String(alumnoDni) : null;
-  let codigo = alumnoCodigo != null ? Number(alumnoCodigo) : null;
-
-  if (!esDocente) {
-    if (codigo != null) {
-      const [alumnos] = await pool.query('SELECT id,dni,codigo,estudiante FROM data_alumnos WHERE codigo = ? LIMIT 1', [codigo]);
-      if (alumnos.length) {
-        alumnoId = alumnos[0].id;
-        dni = alumnos[0].dni ?? dni;
-        alumnoNombre = alumnos[0].estudiante ?? alumnoNombre;
-      }
-    } else if (dni) {
-      const [alumnos] = await pool.query('SELECT id,dni,codigo,estudiante FROM data_alumnos WHERE dni = ? LIMIT 1', [dni]);
-      if (alumnos.length) {
-        alumnoId = alumnos[0].id;
-        codigo = alumnos[0].codigo ?? codigo;
-        alumnoNombre = alumnos[0].estudiante ?? alumnoNombre;
-      }
-    }
-  }
-
-  let docenteId = null;
-  let docenteNombre = values.docente_nombre ?? values.docenteNombre ?? null;
-  if (esDocente && docenteDni) {
-    const [docentes] = await pool.query('SELECT id,nombres,apellidos,dni FROM docentes WHERE dni = ? LIMIT 1', [String(docenteDni)]);
-    if (docentes.length) {
-      docenteId = docentes[0].id;
-      dni = docentes[0].dni;
-      docenteNombre = `${docentes[0].nombres} ${docentes[0].apellidos}`.trim();
-    }
-  }
-
-  const formDataCompleta = {
-    ...formData,
-    descripcion: values.descripcion ?? formData.descripcion ?? body.message ?? body.text ?? null,
-    ubicacion: values.ubicacion ?? formData.ubicacion ?? null,
-    canal: 'whatsapp',
-    builderbot_payload: body,
-  };
-
-  const [result] = await pool.query(
-    `INSERT INTO area_submissions
-      (area_id, alumno_id, alumno_dni, alumno_codigo, alumno_nombre, form_data,
-       submitted_at, status, es_docente, docente_dni, docente_nombre, docente_id)
-     VALUES (?, ?, ?, ?, ?, ?, UTC_TIMESTAMP(6), 'pending', ?, ?, ?, ?)`,
-    [
-      areaId,
-      esDocente ? null : alumnoId,
-      esDocente ? null : dni,
-      esDocente ? null : codigo,
-      esDocente ? null : alumnoNombre,
-      JSON.stringify(formDataCompleta),
-      esDocente,
-      esDocente ? (docenteDni ? String(docenteDni) : dni) : null,
-      esDocente ? docenteNombre : null,
-      esDocente ? docenteId : null,
-    ],
-  );
-
-  emitir('area_submissions', 'INSERT', [{
-    id: result.insertId,
-    area_id: areaId,
-    alumno_nombre: esDocente ? docenteNombre : alumnoNombre,
-    status: 'pending',
-    es_docente: esDocente,
-    form_data: formDataCompleta,
-  }]);
-
-  res.status(201).json({ ok: true, id: result.insertId, status: 'pending' });
-}));
-
-// ---------------------------------------------------------------------------
 
 // ---------------------------------------------------------------------------
 // Página web (frontend compilado) en el mismo dominio que la API

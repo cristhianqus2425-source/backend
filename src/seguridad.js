@@ -68,7 +68,7 @@ export const tokenDeCabecera = (valor) => (valor ?? '').replace(/^Bearer\s+/i, '
 /** Lo que puede hacer un visitante sin sesión (la vista pública) */
 export const PUBLICO = {
   // Se pueden leer completas
-  lectura: new Set(['areas', 'area_fields', 'selection_options', 'pabellones', 'salones', 'chatbot_config']),
+  lectura: new Set(['areas', 'area_fields', 'selection_options', 'pabellones', 'salones']),
   // Solo se puede buscar una fila exacta (p. ej. el alumno por su DNI o código)
   lecturaConFiltro: {
     data_alumnos: ['dni', 'codigo'],
